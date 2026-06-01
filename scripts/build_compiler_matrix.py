@@ -12,7 +12,8 @@ The main flow is:
 4. Derive compiler/build metadata from the source file path.
 5. Merge everything into one dataframe and emit summary tables and plots
    (fixed-size comparisons as PNG bar charts; throughput as vector PDF by default,
-   interactive Plotly HTML with ``--html``, or static Plotly PNG for Confluence with ``--confluence``).
+   interactive Plotly HTML with ``--html``, or static Plotly PNG for Confluence with ``--confluence``;
+   log-log throughput curves plot problem size vs. raw problem size / sec.).
 """
 
 import argparse
@@ -42,6 +43,7 @@ TIME_COL = "Mean time per rep (sec.)"
 BANDWIDTH_COL = "Mean Bandwidth (GiB per sec.)"
 FLOPS_COL = "Mean flops (gigaFLOP per sec.)"
 PROBLEM_SIZE_COL = "Problem size"
+THROUGHPUT_COL = "Problem size / sec."
 COMPILER_HINT_TOKENS = (
     "amdclang",
     "hipcc",
@@ -299,6 +301,31 @@ def collect_kernel_run_data(
     return combined
 
 
+def filter_sweep_data(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep rows from factor sweeps or multi-size runs suitable for throughput curves."""
+    sweep_df = df.copy()
+    return sweep_df[
+        sweep_df["Factor"].notna() | sweep_df.duplicated(["Kernel", "CompilerVariantTuning"], keep=False)
+    ]
+
+
+def add_throughput_column(df: pd.DataFrame) -> pd.DataFrame:
+    """Derive raw problem-size throughput when timing data is present."""
+    if TIME_COL not in df.columns or PROBLEM_SIZE_COL not in df.columns:
+        return df
+
+    out = df.copy()
+    valid = (
+        out[PROBLEM_SIZE_COL].notna()
+        & out[TIME_COL].notna()
+        & (out[PROBLEM_SIZE_COL] > 0)
+        & (out[TIME_COL] > 0)
+    )
+    out[THROUGHPUT_COL] = np.nan
+    out.loc[valid, THROUGHPUT_COL] = out.loc[valid, PROBLEM_SIZE_COL] / out.loc[valid, TIME_COL]
+    return out
+
+
 def choose_available_metrics(df: pd.DataFrame, requested: Optional[List[str]]) -> List[str]:
     """Keep only metrics that are present and have at least one real value."""
     metrics = requested or [TIME_COL, FLOPS_COL, BANDWIDTH_COL]
@@ -510,8 +537,7 @@ def plot_throughput_curves(
     via ``fig.write_image``. If both ``html`` and ``confluence`` are true, PNG is used.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    sweep_df = df.copy()
-    sweep_df = sweep_df[sweep_df["Factor"].notna() | sweep_df.duplicated(["Kernel", "CompilerVariantTuning"], keep=False)]
+    sweep_df = filter_sweep_data(df)
     if sweep_df.empty:
         print("[INFO] No factor-sweep or multi-size data found for throughput plots.")
         return
@@ -522,6 +548,197 @@ def plot_throughput_curves(
         _plot_throughput_curves_pdf(sweep_df, output_dir, metrics)
 
 
+def _format_log_tick_scientific(value: float, _pos: int) -> str:
+    """Format log-axis tick labels as scientific notation (e.g. 1e+05)."""
+    if value <= 0:
+        return ""
+    return f"{value:.0e}"
+
+
+def _apply_loglog_axis_formatting(ax: plt.Axes) -> None:
+    """Use matplotlib-style log ticks with scientific-notation major labels."""
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+
+    formatter = FuncFormatter(_format_log_tick_scientific)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(LogLocator(base=10))
+        axis.set_major_formatter(formatter)
+        axis.set_minor_formatter(NullFormatter())
+
+
+def _plot_loglog_throughput_pdf(sweep_df: pd.DataFrame, output_dir: Path) -> None:
+    """Matplotlib log-log line plots (vector PDF) for throughput vs problem size."""
+    metric_df = sweep_df.dropna(subset=[PROBLEM_SIZE_COL, THROUGHPUT_COL]).copy()
+    if metric_df.empty:
+        return
+
+    for kernel, kernel_df in metric_df.groupby("Kernel", sort=True):
+        fig, ax = plt.subplots(figsize=(15, 7))
+        plotted = False
+
+        for label, line_df in kernel_df.groupby("CompilerVariantTuning", sort=True):
+            line_df = line_df.sort_values([PROBLEM_SIZE_COL, "Factor"])
+            if line_df.empty:
+                continue
+            ax.plot(
+                line_df[PROBLEM_SIZE_COL],
+                line_df[THROUGHPUT_COL],
+                marker="o",
+                linewidth=2,
+                markersize=5,
+                label=label,
+            )
+            plotted = True
+
+        if not plotted:
+            plt.close(fig)
+            continue
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        _apply_loglog_axis_formatting(ax)
+        ax.set_title(f"{kernel} throughput (log-log) - {THROUGHPUT_COL}", fontsize=15)
+        ax.set_xlabel("Problem size")
+        ax.set_ylabel(THROUGHPUT_COL)
+        ax.grid(True, which="major", linestyle="--", alpha=0.35)
+        ax.grid(True, which="minor", linestyle=":", alpha=0.2)
+        ax.set_axisbelow(True)
+        ax.legend(title="Compiler | Variant | Tuning", bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=8)
+        fig.tight_layout()
+        out_path = output_dir / f"{sanitize_filename(kernel)}_throughput_loglog.pdf"
+        fig.savefig(out_path, format="pdf", bbox_inches="tight")
+        plt.close(fig)
+
+
+def _plotly_loglog_axis_style() -> dict:
+    """Axis styling for log-log Plotly charts (decade major grid, lighter minor grid)."""
+    return dict(
+        type="log",
+        dtick=1,
+        tickformat=".0e",
+        showgrid=True,
+        gridcolor="rgba(220, 220, 240, 0.35)",
+        gridwidth=1,
+        griddash="dash",
+        tickfont=dict(size=15),
+        title_font=dict(size=17),
+        minor=dict(
+            showgrid=True,
+            gridcolor="rgba(220, 220, 240, 0.18)",
+            gridwidth=1,
+            griddash="dot",
+        ),
+    )
+
+
+def _plot_loglog_throughput_plotly(sweep_df: pd.DataFrame, output_dir: Path, *, write_png: bool) -> None:
+    """Plotly log-log throughput: standalone HTML, or PNG via ``write_image``."""
+    try:
+        import plotly.graph_objects as go
+    except ImportError as exc:
+        raise ImportError(
+            "Throughput Plotly output requires the 'plotly' package (e.g. pip install plotly)."
+        ) from exc
+
+    if write_png:
+        try:
+            import kaleido  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "Throughput PNG (--confluence) requires the 'kaleido' package (e.g. pip install kaleido)."
+            ) from exc
+
+    loglog_axis_style = _plotly_loglog_axis_style()
+
+    metric_df = sweep_df.dropna(subset=[PROBLEM_SIZE_COL, THROUGHPUT_COL]).copy()
+    if metric_df.empty:
+        return
+
+    for kernel, kernel_df in metric_df.groupby("Kernel", sort=True):
+        traces = []
+
+        for label, line_df in kernel_df.groupby("CompilerVariantTuning", sort=True):
+            line_df = line_df.sort_values([PROBLEM_SIZE_COL, "Factor"])
+            if line_df.empty:
+                continue
+            traces.append(
+                go.Scatter(
+                    x=line_df[PROBLEM_SIZE_COL],
+                    y=line_df[THROUGHPUT_COL],
+                    mode="lines+markers",
+                    name=str(label),
+                    line=dict(width=2),
+                    marker=dict(size=10),
+                )
+            )
+
+        if not traces:
+            continue
+
+        fig = go.Figure(data=traces)
+        fig.update_layout(
+            title=dict(text=f"{kernel} throughput (log-log) - {THROUGHPUT_COL}", font=dict(size=24)),
+            xaxis_title="Problem size",
+            yaxis_title=THROUGHPUT_COL,
+            legend_title_text="Compiler | Variant | Tuning",
+            legend=dict(
+                font=dict(size=14),
+                title_font=dict(size=15),
+                yanchor="top",
+                y=1,
+                xanchor="left",
+                x=1.02,
+            ),
+            hovermode="closest",
+            hoverlabel=dict(namelength=-1, font=dict(size=15)),
+            template="plotly_dark",
+            font=dict(size=16),
+            width=1100,
+            height=560,
+            margin=dict(l=76, r=220, t=76, b=58),
+        )
+        fig.update_xaxes(**loglog_axis_style)
+        fig.update_yaxes(**loglog_axis_style)
+
+        stem = f"{sanitize_filename(kernel)}_throughput_loglog"
+        if write_png:
+            out_path = output_dir / f"{stem}.png"
+            fig.write_image(str(out_path))
+        else:
+            out_path = output_dir / f"{stem}.html"
+            fig.write_html(out_path, include_plotlyjs="cdn", full_html=True)
+
+
+def plot_loglog_throughput_curves(
+    df: pd.DataFrame,
+    output_dir: Path,
+    html: bool = False,
+    *,
+    confluence: bool = False,
+) -> None:
+    """Plot log-log throughput (problem size vs. raw problem size / sec.) for sweeps.
+
+    Uses the same sweep detection and output-format rules as ``plot_throughput_curves``.
+    """
+    if TIME_COL not in df.columns or df[TIME_COL].notna().sum() == 0:
+        print("[INFO] Skipping log-log throughput plots: no timing data.")
+        return
+    if THROUGHPUT_COL not in df.columns or df[THROUGHPUT_COL].notna().sum() == 0:
+        print("[INFO] Skipping log-log throughput plots: no valid throughput values.")
+        return
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sweep_df = filter_sweep_data(df)
+    if sweep_df.empty:
+        print("[INFO] No factor-sweep or multi-size data found for log-log throughput plots.")
+        return
+
+    if html or confluence:
+        _plot_loglog_throughput_plotly(sweep_df, output_dir, write_png=confluence)
+    else:
+        _plot_loglog_throughput_pdf(sweep_df, output_dir)
+
+
 def write_summary_tables(df: pd.DataFrame, output_dir: Path, metrics: List[str]) -> None:
     """Write merged and peak-performance summary tables alongside the plots.
 
@@ -530,6 +747,8 @@ def write_summary_tables(df: pd.DataFrame, output_dir: Path, metrics: List[str])
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_columns = ["Kernel", "Compiler", "Variant", "Tuning", PROBLEM_SIZE_COL, "Factor", *metrics]
+    if THROUGHPUT_COL in df.columns:
+        summary_columns.append(THROUGHPUT_COL)
     present_columns = [column for column in summary_columns if column in df.columns]
     df[present_columns].sort_values(["Kernel", "Compiler", "Variant", "Tuning", PROBLEM_SIZE_COL]).to_csv(
         output_dir / "kernel_run_data_summary.csv",
@@ -587,7 +806,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-throughput-plots",
         action="store_true",
-        help="Skip throughput plots (PDF by default; use --html or --confluence for Plotly)",
+        help="Skip throughput plots, including log-log problem size / sec. curves (PDF by default; use --html or --confluence for Plotly)",
     )
     parser.add_argument("--verbose", action="store_true", help="Print input discovery details")
     return parser.parse_args()
@@ -612,6 +831,8 @@ def main() -> int:
         print("No kernel-run-data CSV rows found.")
         return 1
 
+    df = add_throughput_column(df)
+
     output_dir.mkdir(parents=True, exist_ok=True)
     combined_path = output_dir / "kernel-run-data-merged.csv"
     df.to_csv(combined_path, index=False)
@@ -631,6 +852,12 @@ def main() -> int:
                 df,
                 output_dir / "throughput-plots",
                 metrics,
+                html=args.html,
+                confluence=args.confluence,
+            )
+            plot_loglog_throughput_curves(
+                df,
+                output_dir / "throughput-plots",
                 html=args.html,
                 confluence=args.confluence,
             )
