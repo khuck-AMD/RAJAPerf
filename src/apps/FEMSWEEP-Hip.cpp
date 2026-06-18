@@ -50,9 +50,13 @@ __global__ void FEMSweep3D( const Real_ptr Bdat,
   for (Index_type hp = 0; hp < nhp; ++hp)
   {
     const Index_type nehp = phpaa_r[ohp + hp];
-    for (Index_type k = threadIdx.x; k < nehp; k += block_size)
+    const Index_type nchunks = (nehp + block_size - 1) / block_size;
+    for (Index_type chunk = 0; chunk < nchunks; ++chunk)
     {
-      FEMSWEEP_KERNEL_HYPERPLANE_ELEMENT;
+      const Index_type k = chunk * block_size + threadIdx.x;
+      if (k < nehp) {
+        FEMSWEEP_KERNEL_HYPERPLANE_ELEMENT;
+      }
     }
     __syncthreads();
     nehp_pos += nehp;
@@ -122,9 +126,6 @@ void FEMSWEEP::runHipVariantImpl(VariantID vid)
       using outer_x =
           RAJA::LoopPolicy<RAJA::hip_block_x_direct_unchecked>;
 
-      using inner_x =
-          RAJA::LoopPolicy<RAJA::hip_thread_size_x_loop<block_size>>;
-
       startTimer();
       // Loop counter increment uses macro to quiet C++20 compiler warning
       for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
@@ -142,10 +143,14 @@ void FEMSWEEP::runHipVariantImpl(VariantID vid)
                for (Index_type hp = 0; hp < nhp; ++hp)
                {
                  const Index_type nehp = phpaa_r[ohp + hp];
-                 RAJA::loop<inner_x>(ctx, RAJA::RangeSegment(0, nehp),
-                     [&](Index_type k) {
-                   FEMSWEEP_KERNEL_HYPERPLANE_ELEMENT;
-                 });  // k loop
+                 const Index_type nchunks = (nehp + block_size - 1) / block_size;
+                 for (Index_type chunk = 0; chunk < nchunks; ++chunk)
+                 {
+                   const Index_type k = chunk * block_size + threadIdx.x;
+                   if (k < nehp) {
+                     FEMSWEEP_KERNEL_HYPERPLANE_ELEMENT;
+                   }
+                 }  // k chunk loop
                  ctx.teamSync();
                  nehp_pos += nehp;
                }

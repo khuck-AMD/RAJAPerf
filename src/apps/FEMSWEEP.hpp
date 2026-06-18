@@ -151,12 +151,17 @@ constexpr long FDS = 4;  // number of DOFs per face
     { \
       const Index_type ffj = f * FDS + j; \
       const Index_type djs = s == 0 ? idx1[ffj] : idx2[ffj]; \
-      Real_type F = 0.0; \
-      for (Index_type i = 0; i < FDS; i++) \
+      Real_type x_face[FDS]; \
+      for (Index_type i = 0; i < FDS; ++i) \
       { \
         const Index_type ffi = f * FDS + i; \
         const Index_type dis = s == 0 ? idx2[ffi] : idx1[ffi]; \
-        F += Ffactor * Fdat[i + j * FDS + (s ^ 1) * FDS * FDS + f * 2 * FDS * FDS + a * sharedinteriorfaces * 2 * FDS * FDS] * Xdat[dis + g * ND * ne + a * ng * ND * ne]; \
+        x_face[i] = Xdat[dis + g * ND * ne + a * ng * ND * ne]; \
+      } \
+      Real_type F = 0.0; \
+      for (Index_type i = 0; i < FDS; i++) \
+      { \
+        F += Ffactor * Fdat[i + j * FDS + (s ^ 1) * FDS * FDS + f * 2 * FDS * FDS + a * sharedinteriorfaces * 2 * FDS * FDS] * x_face[i]; \
       } \
       b[djs % ND] -= F; \
     } \
@@ -301,11 +306,12 @@ public:
 private:
 #if defined(RAJA_ENABLE_HIP)
   static const size_t default_gpu_block_size = 64;
+  using gpu_block_sizes_type = camp::list<camp::num<32>, camp::num<64>>;
 #else
   static const size_t default_gpu_block_size = 128;
-#endif
   using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size,
                                                          integer::MultipleOf<32>>;
+#endif
 
   AngularQuadratureLite * m_angularquadrature;
   MeshGenerator * m_meshgen;
