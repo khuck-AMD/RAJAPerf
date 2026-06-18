@@ -25,36 +25,33 @@ template < size_t block_size >
 __global__ void Mass3DEA(const Real_ptr B, const Real_ptr D, Real_ptr M) {
 
   const Index_type e = blockIdx.x;
+  const Index_type tid =
+      threadIdx.x + mea::D1D * (threadIdx.y + mea::D1D * threadIdx.z);
 
   MASS3DEA_0
 
-  GPU_FOREACH_THREAD_INC(iz, z, 1, mea::D1D) {
-    GPU_FOREACH_THREAD_INC(d, x, mea::D1D, mea::D1D) {
-      GPU_FOREACH_THREAD_INC(q, y, mea::Q1D, mea::D1D) {
-        MASS3DEA_1
-      }
-    }
+  if (tid < mea::Q1D * mea::D1D) {
+    const Index_type q = tid / mea::D1D;
+    const Index_type d = tid % mea::D1D;
+    MASS3DEA_1
   }
 
   MASS3DEA_2
 
-  GPU_FOREACH_THREAD_INC(k1, x, mea::Q1D, mea::D1D) {
-    GPU_FOREACH_THREAD_INC(k2, y, mea::Q1D, mea::D1D) {
-      GPU_FOREACH_THREAD_INC(k3, z, mea::Q1D, mea::D1D) {
-        MASS3DEA_3
-      }
-    }
+  constexpr Index_type nthreads = mea::D1D * mea::D1D * mea::D1D;
+  for (Index_type t = tid; t < mea::Q1D * mea::Q1D * mea::Q1D; t += nthreads) {
+    const Index_type k1 = t / (mea::Q1D * mea::Q1D);
+    const Index_type k2 = (t / mea::Q1D) % mea::Q1D;
+    const Index_type k3 = t % mea::Q1D;
+    MASS3DEA_3
   }
 
   __syncthreads();
 
-  GPU_FOREACH_THREAD_INC(i1, x, mea::D1D, mea::D1D) {
-    GPU_FOREACH_THREAD_INC(i2, y, mea::D1D, mea::D1D) {
-      GPU_FOREACH_THREAD_INC(i3, z, mea::D1D, mea::D1D) {
-        MASS3DEA_4
-      }
-    }
-  }
+  const Index_type i1 = threadIdx.x;
+  const Index_type i2 = threadIdx.y;
+  const Index_type i3 = threadIdx.z;
+  MASS3DEA_4
 
 }
 
@@ -196,11 +193,11 @@ void MASS3DEA::runHipVariantImpl(VariantID vid)
 
       using outer_x = RAJA::LoopPolicy<RAJA::hip_block_x_direct>;
 
-      using inner_x = RAJA::LoopPolicy<RAJA::hip_thread_x_loop>;
+      using inner_x = RAJA::LoopPolicy<RAJA::hip_thread_size_x_loop<mea::D1D>>;
 
-      using inner_y = RAJA::LoopPolicy<RAJA::hip_thread_y_loop>;
+      using inner_y = RAJA::LoopPolicy<RAJA::hip_thread_size_y_loop<mea::D1D>>;
 
-      using inner_z = RAJA::LoopPolicy<RAJA::hip_thread_z_loop>;
+      using inner_z = RAJA::LoopPolicy<RAJA::hip_thread_size_z_loop<mea::D1D>>;
 
       //threadIdx, blockDim, blockIdx, gridDim cached
       using CachePolicy = RAJA::HipIndicesAndDims<false, false, true, false>;
@@ -213,6 +210,32 @@ void MASS3DEA::runHipVariantImpl(VariantID vid)
         MASS3DEA_HIP_RAJA_LAUNCH;
 
       }  // loop over kernel reps
+      stopTimer();
+
+    } else if constexpr (tune_idx == 2) {
+
+      constexpr bool async = true;
+
+      using launch_policy = RAJA::LaunchPolicy<
+          RAJA::hip_launch_t<async, mea::D1D * mea::D1D * mea::D1D>>;
+
+      using outer_x = RAJA::LoopPolicy<RAJA::hip_block_x_direct>;
+
+      using inner_x = RAJA::LoopPolicy<RAJA::hip_thread_x_direct>;
+
+      using inner_y = RAJA::LoopPolicy<RAJA::hip_thread_y_direct>;
+
+      using inner_z = RAJA::LoopPolicy<RAJA::hip_thread_z_direct>;
+
+      using CachePolicy = RAJA::HipIndicesAndDims<false, false, true, false>;
+      using launch_context =
+          RAJA::LaunchContextT<
+              RAJA::HipLaunchContextIndicesAndDimsPolicy<CachePolicy>>;
+
+      startTimer();
+      for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
+        MASS3DEA_HIP_RAJA_LAUNCH;
+      }
       stopTimer();
     }
 
@@ -253,6 +276,9 @@ void MASS3DEA::defineHipVariantTunings()
 
           addVariantTuning<&MASS3DEA::runHipVariantImpl<block_size, 1>>(
               vid, "cached_block_stride_loop_" + std::to_string(block_size));
+
+          addVariantTuning<&MASS3DEA::runHipVariantImpl<block_size, 2>>(
+              vid, "cached_block_direct_" + std::to_string(block_size));
 
         }
 

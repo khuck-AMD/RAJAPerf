@@ -118,22 +118,52 @@ constexpr RAJA::Index_type Q1D = 5;
 
 #define MASS3DEA_3 s_D[k1][k2][k3] = MEA_D(k1, k2, k3, e);
 
+/* Naive reference (kept for documentation):                                  \
+ *   val(i,j) = sum_{k1,k2,k3} s_B[k1][i1] s_B[k1][j1]                         \
+ *                          * s_B[k2][i2] s_B[k2][j2]                          \
+ *                          * s_B[k3][i3] s_B[k3][j3] s_D[k1][k2][k3]          \
+ * which does 125 quadrature points * 7 products per output (~875 FLOP/out).   \
+ *                                                                             \
+ * Sum-factorized form below reassociates the separable B factors and hoists   \
+ * the partial contractions out of the j-loops they do not depend on:          \
+ *   T[k1][k2] = sum_k3 (s_B[k3][i3] s_B[k3][j3]) s_D[k1][k2][k3]  (per j3)     \
+ *   U[k1]     = sum_k2 (s_B[k2][i2] s_B[k2][j2]) T[k1][k2]        (per j2,j3)  \
+ *   val       = sum_k1 (s_B[k1][i1] s_B[k1][j1]) U[k1]            (per output) \
+ * cutting the per-thread FMA count by ~40x. */
+/* NOTE: explicit RAJAPERF_UNROLL on these constant-trip loops was measured to                \
+ * REGRESS on amdclang 6.4.1/gfx942 (extra register pressure -> spills), so the                \
+ * loops are intentionally left for the compiler to schedule. */
 #define MASS3DEA_4                                                             \
-  for (Index_type j1 = 0; j1 < mea::D1D; ++j1) {                               \
-    for (Index_type j2 = 0; j2 < mea::D1D; ++j2) {                             \
-      for (Index_type j3 = 0; j3 < mea::D1D; ++j3) {                           \
-                                                                               \
-        Real_type val = 0.0;                                                   \
-        for (Index_type k1 = 0; k1 < mea::Q1D; ++k1) {                         \
-          for (Index_type k2 = 0; k2 < mea::Q1D; ++k2) {                       \
-            for (Index_type k3 = 0; k3 < mea::Q1D; ++k3) {                     \
-                                                                               \
-              val += s_B[k1][i1] * s_B[k1][j1] * s_B[k2][i2] * s_B[k2][j2] *   \
-                     s_B[k3][i3] * s_B[k3][j3] * s_D[k1][k2][k3];              \
-            }                                                                  \
-          }                                                                    \
+  for (Index_type j3 = 0; j3 < mea::D1D; ++j3) {                               \
+    Real_type T[mea::Q1D * mea::Q1D];                                          \
+    for (Index_type kk = 0; kk < mea::Q1D * mea::Q1D; ++kk) {                  \
+      T[kk] = 0.0;                                                             \
+    }                                                                          \
+    for (Index_type k3 = 0; k3 < mea::Q1D; ++k3) {                            \
+      const Real_type b3 = s_B[k3][i3] * s_B[k3][j3];                          \
+      for (Index_type k1 = 0; k1 < mea::Q1D; ++k1) {                          \
+        for (Index_type k2 = 0; k2 < mea::Q1D; ++k2) {                        \
+          T[k1 * mea::Q1D + k2] += b3 * s_D[k1][k2][k3];                       \
         }                                                                      \
-        MEA_M(i1, i2, i3, j1, j2, j3, e) = val;                                \
+      }                                                                        \
+    }                                                                          \
+    for (Index_type j2 = 0; j2 < mea::D1D; ++j2) {                             \
+      Real_type U[mea::Q1D];                                                   \
+      for (Index_type k1 = 0; k1 < mea::Q1D; ++k1) {                          \
+        U[k1] = 0.0;                                                           \
+      }                                                                        \
+      for (Index_type k2 = 0; k2 < mea::Q1D; ++k2) {                          \
+        const Real_type b2 = s_B[k2][i2] * s_B[k2][j2];                        \
+        for (Index_type k1 = 0; k1 < mea::Q1D; ++k1) {                        \
+          U[k1] += b2 * T[k1 * mea::Q1D + k2];                                 \
+        }                                                                      \
+      }                                                                        \
+      for (Index_type j1 = 0; j1 < mea::D1D; ++j1) {                           \
+        Real_type val = 0.0;                                                   \
+        for (Index_type k1 = 0; k1 < mea::Q1D; ++k1) {                        \
+          val += s_B[k1][i1] * s_B[k1][j1] * U[k1];                            \
+        }                                                                      \
+        MEA_M(i1, i2, i3, j1, j2, j3, e) = val;                               \
       }                                                                        \
     }                                                                          \
   }
