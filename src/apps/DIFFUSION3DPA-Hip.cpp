@@ -23,11 +23,11 @@
 namespace rajaperf {
 namespace apps {
 
-template < size_t block_size >
+template < size_t block_size, bool symmetric >
   __launch_bounds__(block_size)
 __global__ void Diffusion3DPA(const Real_ptr Basis,
                               const Real_ptr dBasis, const Real_ptr D,
-                              const Real_ptr X, Real_ptr Y, bool symmetric) {
+                              const Real_ptr X, Real_ptr Y) {
 
   const Index_type e = blockIdx.x;
 
@@ -128,10 +128,10 @@ void DIFFUSION3DPA::runHipVariantImpl(VariantID vid) {
       dim3 nthreads_per_block(diff::Q1D, diff::Q1D, diff::Q1D);
       constexpr size_t shmem = 0;
 
-      RPlaunchHipKernel( (Diffusion3DPA<block_size>),
+      RPlaunchHipKernel( (Diffusion3DPA<block_size, true>),
                          NE, nthreads_per_block,
                          shmem, res.get_stream(),
-                         Basis, dBasis, D, X, Y, symmetric );
+                         Basis, dBasis, D, X, Y );
     }
     stopTimer();
 
@@ -169,6 +169,8 @@ void DIFFUSION3DPA::runHipVariantImpl(VariantID vid) {
 
           RAJA::loop<outer_x>(ctx, RAJA::RangeSegment(0, NE),
             [&](Index_type e) {
+
+              constexpr bool symmetric = true;
 
               DIFFUSION3DPA_0_GPU;
 
