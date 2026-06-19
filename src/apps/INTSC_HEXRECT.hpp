@@ -126,7 +126,7 @@ public:
 
   template < Size_type block_size >
   void runCudaVariantImpl(VariantID vid);
-  template < Size_type block_size >
+  template < Size_type block_size, size_t tune_idx >
   void runHipVariantImpl(VariantID vid);
 
 private:
