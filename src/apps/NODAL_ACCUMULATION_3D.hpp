@@ -96,12 +96,12 @@ public:
 
   template < size_t block_size >
   void runCudaVariantImpl(VariantID vid);
-  template < size_t block_size >
+  template < size_t block_size, size_t tune_idx >
   void runHipVariantImpl(VariantID vid);
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size>;
+  using gpu_block_sizes_type = integer::list_type<64, 128, 256, 512, 1024>;
 
   Real_ptr m_x;
   Real_ptr m_vol;
@@ -110,6 +110,11 @@ private:
   Index_type* m_real_zones;
   Index_type m_nodal_array_length;
   Index_type m_zonal_array_length;
+
+  // Auxiliary connectivity for the atomic-free node-centric gather HIP tuning.
+  // Built in setUp; harmless (unused) for other variants.
+  Real_ptr m_real_zone_mask;        // 1.0 at real zone indices, else 0.0 (zonal)
+  Index_type* m_real_nodes;         // linear indices of the real nodes
 };
 
 } // end namespace apps

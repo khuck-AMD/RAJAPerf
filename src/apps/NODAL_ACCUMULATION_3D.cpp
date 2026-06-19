@@ -85,6 +85,46 @@ void NODAL_ACCUMULATION_3D::setUp(VariantID vid, size_t RAJAPERF_UNUSED_ARG(tune
                                                   static_cast<Index_type>(-1), vid);
 
   setRealZones_3d(m_real_zones, *m_domain);
+
+  // ---------------------------------------------------------------------
+  // Auxiliary connectivity for the atomic-free HIP tunings.  These mirror
+  // the structured-mesh indexing used by setRealZones_3d and let the gather
+  // and coloring kernels avoid atomics entirely.
+  // ---------------------------------------------------------------------
+  const Index_type imin = m_domain->imin;
+  const Index_type imax = m_domain->imax;
+  const Index_type jmin = m_domain->jmin;
+  const Index_type jmax = m_domain->jmax;
+  const Index_type kmin = m_domain->kmin;
+  const Index_type kmax = m_domain->kmax;
+  const Index_type jp = m_domain->jp;
+  const Index_type kp = m_domain->kp;
+
+  // 1.0 at real-zone linear indices, 0.0 elsewhere (boundary mask for gather).
+  auto reset_mask = allocAndInitDataConstForInit(m_real_zone_mask,
+                                                  m_zonal_array_length, 0.0, vid);
+  // Linear indices of the real nodes (inclusive upper bounds vs. real zones).
+  auto reset_rn = allocAndInitDataConstForInit(m_real_nodes, m_domain->n_real_nodes,
+                                               static_cast<Index_type>(-1), vid);
+
+  for (Index_type k = kmin; k < kmax; k++) {
+    for (Index_type j = jmin; j < jmax; j++) {
+      for (Index_type i = imin; i < imax; i++) {
+        m_real_zone_mask[i + j*jp + k*kp] = 1.0;
+      }
+    }
+  }
+
+  {
+    Index_type idx = 0;
+    for (Index_type k = kmin; k <= kmax; k++) {
+      for (Index_type j = jmin; j <= jmax; j++) {
+        for (Index_type i = imin; i <= imax; i++) {
+          m_real_nodes[idx++] = i + j*jp + k*kp;
+        }
+      }
+    }
+  }
 }
 
 void NODAL_ACCUMULATION_3D::updateChecksum(VariantID vid, size_t RAJAPERF_UNUSED_ARG(tune_idx))
@@ -97,6 +137,8 @@ void NODAL_ACCUMULATION_3D::tearDown(VariantID vid, size_t RAJAPERF_UNUSED_ARG(t
   deallocData(m_x, vid);
   deallocData(m_vol, vid);
   deallocData(m_real_zones, vid);
+  deallocData(m_real_zone_mask, vid);
+  deallocData(m_real_nodes, vid);
 }
 
 } // end namespace apps
