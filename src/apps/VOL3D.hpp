@@ -174,14 +174,14 @@ public:
 
   template < size_t block_size >
   void runCudaVariantImpl(VariantID vid);
-  template < size_t block_size >
+  template < size_t block_size, size_t tune_idx >
   void runHipVariantImpl(VariantID vid);
   template < size_t work_group_size >
   void runSyclVariantImpl(VariantID vid);
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size>;
+  using gpu_block_sizes_type = integer::list_type<64, 128, 256, 512, 1024>;
 
   Real_ptr m_x;
   Real_ptr m_y;
