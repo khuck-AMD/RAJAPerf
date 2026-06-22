@@ -135,7 +135,9 @@ public:
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size>;
+  // Additive block-size tunings (HIP/CUDA): keep 256 as default, expose more
+  // points for the auto-tuner on this bandwidth/latency-bound 2D stencil.
+  using gpu_block_sizes_type = integer::list_type<64, 128, 256, 512, 1024>;
 
   Real_ptr m_x;
   Real_ptr m_y;
