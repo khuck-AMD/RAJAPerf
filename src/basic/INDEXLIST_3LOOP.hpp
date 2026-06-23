@@ -92,7 +92,11 @@ public:
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::list_type<default_gpu_block_size>;
+  // 3-phase stream compaction (flag map -> exclusive scan -> scatter). For RAJA,
+  // block_size also tunes the RAJA exclusive_scan; for Base the scan is rocPRIM
+  // (block_size only sizes the two trivial map kernels). Expose several so the
+  // auto-tuner can pick the best per problem size (bit-exact across sizes).
+  using gpu_block_sizes_type = integer::list_type<64,128,256,512,1024>;
 
   Real_ptr m_x;
   Int_ptr m_list;
