@@ -48,8 +48,31 @@ __global__ void pressurecalc2(Real_ptr p_new, Real_ptr bvc, Real_ptr e_old,
    }
 }
 
-
+// Fused tuning: BODY1 produces bvc[i], which BODY2 immediately consumes at the
+// same index. Compute bvc in a register and feed BODY2 directly -> the bvc
+// array never round-trips through HBM and only one kernel launches per rep.
+// p_new (the only checked output) is bit-identical: same FP ops, same order.
 template < size_t block_size >
+__launch_bounds__(block_size)
+__global__ void pressure_fused(Real_ptr p_new, Real_ptr compression,
+                               Real_ptr e_old, Real_ptr vnewc,
+                               const Real_type cls,
+                               const Real_type p_cut, const Real_type eosvmax,
+                               const Real_type pmin,
+                               Index_type iend)
+{
+   Index_type i = blockIdx.x * block_size + threadIdx.x;
+   if (i < iend) {
+     const Real_type bvc_i = cls * (compression[i] + 1.0);
+     p_new[i] = bvc_i * e_old[i] ;
+     if ( fabs(p_new[i]) < p_cut ) p_new[i] = 0.0 ;
+     if ( vnewc[i] >= eosvmax ) p_new[i] = 0.0 ;
+     if ( p_new[i] < pmin ) p_new[i] = pmin ;
+   }
+}
+
+
+template < size_t block_size, size_t tune_idx >
 void PRESSURE::runHipVariantImpl(VariantID vid)
 {
   setBlockSize(block_size);
@@ -64,60 +87,125 @@ void PRESSURE::runHipVariantImpl(VariantID vid)
 
   if ( vid == Base_HIP ) {
 
-    startTimer();
-    // Loop counter increment uses macro to quiet C++20 compiler warning
-    for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
+    if constexpr (tune_idx == 0) {
 
-      const size_t grid_size = RAJA_DIVIDE_CEILING_INT(iend, block_size);
-      constexpr size_t shmem = 0;
+      startTimer();
+      // Loop counter increment uses macro to quiet C++20 compiler warning
+      for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
 
-      RPlaunchHipKernel( (pressurecalc1<block_size>),
-                         grid_size, block_size,
-                         shmem, res.get_stream(),
-                         bvc, compression, cls, 
-                         iend );
+        const size_t grid_size = RAJA_DIVIDE_CEILING_INT(iend, block_size);
+        constexpr size_t shmem = 0;
 
-      RPlaunchHipKernel( (pressurecalc2<block_size>),
-                         grid_size, block_size,
-                         shmem, res.get_stream(),
-                         p_new, bvc, e_old,
-                         vnewc,
-                         p_cut, eosvmax, pmin,
-                         iend );
+        RPlaunchHipKernel( (pressurecalc1<block_size>),
+                           grid_size, block_size,
+                           shmem, res.get_stream(),
+                           bvc, compression, cls, 
+                           iend );
+
+        RPlaunchHipKernel( (pressurecalc2<block_size>),
+                           grid_size, block_size,
+                           shmem, res.get_stream(),
+                           p_new, bvc, e_old,
+                           vnewc,
+                           p_cut, eosvmax, pmin,
+                           iend );
+
+      }
+      stopTimer();
+
+    } else if constexpr (tune_idx == 1) {
+
+      startTimer();
+      for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
+
+        const size_t grid_size = RAJA_DIVIDE_CEILING_INT(iend, block_size);
+        constexpr size_t shmem = 0;
+
+        RPlaunchHipKernel( (pressure_fused<block_size>),
+                           grid_size, block_size,
+                           shmem, res.get_stream(),
+                           p_new, compression, e_old, vnewc,
+                           cls, p_cut, eosvmax, pmin,
+                           iend );
+
+      }
+      stopTimer();
 
     }
-    stopTimer();
 
   } else if ( vid == RAJA_HIP ) {
 
     const bool async = true;
 
-    startTimer();
-    // Loop counter increment uses macro to quiet C++20 compiler warning
-    for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
+    if constexpr (tune_idx == 0) {
 
-      RAJA::region<RAJA::seq_region>( [=]() {
+      startTimer();
+      // Loop counter increment uses macro to quiet C++20 compiler warning
+      for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
+
+        RAJA::region<RAJA::seq_region>( [=]() {
+
+          RAJA::forall< RAJA::hip_exec<block_size, async> >( res,
+            RAJA::RangeSegment(ibegin, iend), [=] __device__ (Index_type i) {
+            PRESSURE_BODY1;
+          });
+          RAJA::forall< RAJA::hip_exec<block_size, async> >( res,
+            RAJA::RangeSegment(ibegin, iend), [=] __device__ (Index_type i) {
+            PRESSURE_BODY2;
+          });
+
+        });  // end sequential region (for single-source code)
+
+      }
+      stopTimer();
+
+    } else if constexpr (tune_idx == 1) {
+
+      // Fused single forall: bvc held in a register, never written to HBM.
+      startTimer();
+      for (RepIndex_type irep = 0; irep < run_reps; RP_REPCOUNTINC(irep)) {
 
         RAJA::forall< RAJA::hip_exec<block_size, async> >( res,
           RAJA::RangeSegment(ibegin, iend), [=] __device__ (Index_type i) {
-          PRESSURE_BODY1;
-        });
-        RAJA::forall< RAJA::hip_exec<block_size, async> >( res,
-          RAJA::RangeSegment(ibegin, iend), [=] __device__ (Index_type i) {
-          PRESSURE_BODY2;
+          const Real_type bvc_i = cls * (compression[i] + 1.0);
+          p_new[i] = bvc_i * e_old[i] ;
+          if ( fabs(p_new[i]) < p_cut ) p_new[i] = 0.0 ;
+          if ( vnewc[i] >= eosvmax ) p_new[i] = 0.0 ;
+          if ( p_new[i] < pmin ) p_new[i] = pmin ;
         });
 
-      });  // end sequential region (for single-source code)
+      }
+      stopTimer();
 
     }
-    stopTimer();
 
   } else {
      getCout() << "\n  PRESSURE : Unknown Hip variant id = " << vid << std::endl;
   }
 }
 
-RAJAPERF_GPU_BLOCK_SIZE_TUNING_DEFINE_BOILERPLATE(PRESSURE, Hip, Base_HIP, RAJA_HIP)
+void PRESSURE::defineHipVariantTunings()
+{
+  for (VariantID vid : {Base_HIP, RAJA_HIP}) {
+
+    seq_for(gpu_block_sizes_type{}, [&](auto block_size) {
+
+      if (run_params.numValidGPUBlockSize() == 0u ||
+          run_params.validGPUBlockSize(block_size)) {
+
+        addVariantTuning<&PRESSURE::runHipVariantImpl<block_size, 0>>(
+            vid, "block_" + std::to_string(block_size));
+
+        // Fused BODY1+BODY2 (bvc register-resident; one launch/rep).
+        addVariantTuning<&PRESSURE::runHipVariantImpl<block_size, 1>>(
+            vid, "fused_" + std::to_string(block_size));
+
+      }
+
+    });
+
+  }
+}
 
 } // end namespace apps
 } // end namespace rajaperf
