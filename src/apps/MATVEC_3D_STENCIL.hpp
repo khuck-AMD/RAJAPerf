@@ -154,7 +154,11 @@ public:
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size>;
+  // 27-point indirection-stencil matvec: bandwidth/latency-bound and (unlike the
+  // 2D DEL_DOT stencil) VGPR-limited to occupancy 5, so block size affects
+  // latency hiding / scheduling granularity. Expose several sizes so the
+  // auto-tuner can pick the best per problem size (bit-identical across sizes).
+  using gpu_block_sizes_type = integer::list_type<64, 128, 256, 512, 1024>;
 
   struct Matrix
   {
