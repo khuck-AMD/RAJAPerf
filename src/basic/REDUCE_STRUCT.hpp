@@ -134,7 +134,10 @@ public:
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size>;
+  // 6-way reduction (sum/min/max over x,y). Base kernel uses 6*block_size doubles
+  // of dynamic LDS, so block size trades LDS-limited occupancy vs per-block
+  // reduction/atomic overhead. Expose several so the auto-tuner can pick best.
+  using gpu_block_sizes_type = integer::list_type<64,128,256,512,1024>;
   Real_ptr m_x; Real_ptr m_y;
   Real_type	m_init_sum; 
   Real_type	m_init_min; 
