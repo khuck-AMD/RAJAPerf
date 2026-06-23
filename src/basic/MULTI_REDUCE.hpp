@@ -115,7 +115,11 @@ public:
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size>;
+  // Atomic-histogram (scatter-add) kernel: occupancy is already 8/SIMD, so the
+  // useful GPU knob is block size (affects per-block LDS pre-reduction vs global
+  // atomic count). Expose several so the auto-tuner can pick the best per size
+  // and avoid the slow small-block + global_direct corner. (HIP/CUDA-shared.)
+  using gpu_block_sizes_type = integer::list_type<64,128,256,512,1024>;
 
   static const size_t default_cuda_atomic_global_replication = 2;
   static const size_t default_cuda_atomic_shared_replication = 16;
