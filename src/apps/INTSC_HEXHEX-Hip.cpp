@@ -33,8 +33,19 @@ namespace rajaperf
 namespace apps
 {
 
+// The per-thread tri-tet intersection (cuda_intsc_tri_tet) is very
+// register-heavy (large local arrays + linked-list clipping), so it always
+// spills to scratch.  Forcing a high min-blocks-per-CU caps the VGPR budget
+// and roughly doubles the spill traffic, which dominates runtime: this kernel
+// is spill/scratch-bound, not occupancy-bound.  min-blocks = 1 lets the
+// compiler use the full 256-VGPR budget (lowest scratch), matching the
+// Lambda/RAJA forall wrappers.
+#ifndef RAJAPERF_HEXHEX_MIN_BLOCKS
+#define RAJAPERF_HEXHEX_MIN_BLOCKS 1
+#endif
+
 template < Size_type block_size >
-__launch_bounds__(block_size,3)
+__launch_bounds__(block_size,RAJAPERF_HEXHEX_MIN_BLOCKS)
 __global__ void intsc_hexhex_hip
   ( Real_ptr const dsubz,
     Real_ptr const tsubz,
