@@ -123,8 +123,13 @@ public:
 
 private:
   static const size_t default_gpu_block_size = 256;
-  using gpu_block_sizes_type = integer::make_gpu_block_size_list_type<default_gpu_block_size,
-                                                         integer::MultipleOf<32>>;
+  // Block size sets the total threads/block; the HIP/CUDA variants fix the
+  // m-extent at 32 and split the remaining block_size/32 across (g,z) via the
+  // squarest factor pair.  This kernel is latency-bound at max occupancy, so
+  // exposing several block shapes lets the auto-tuner pick the best
+  // psi/ell cache-reuse + latency-hiding trade-off per problem size.
+  // (All multiples of 32; bit-identical across shapes.)
+  using gpu_block_sizes_type = integer::list_type<32, 64, 128, 256, 512, 1024>;
 
   Real_ptr m_phidat;
   Real_ptr m_elldat;
