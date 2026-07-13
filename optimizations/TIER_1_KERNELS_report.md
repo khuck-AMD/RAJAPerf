@@ -62,12 +62,19 @@ no atomics, deterministic, bit-exact. Best at `gather_1024`; both Base and RAJA.
 A parity-**coloring** alternative was implemented, measured (regression), and
 removed.
 
-### INTSC_HEXRECT — ~1.8× — *divergence reduction*
+### INTSC_HEXRECT — ~1.8× — *divergence reduction* — REVERTED (not general)
 Branch-divergence/latency-bound geometry kernel (VALU ~9% busy, LDS-capped to ~4
 waves/CU). The default linear work mapping packs all 8 "octants" (different
 clip topologies) into every wavefront. An **octant-grouped mapping** (pure
 arithmetic bijection, no permutation array) makes each wavefront control-flow
 uniform → ~1.6× @1024, ~1.8× @16384 on all three variants, bit-identical.
+
+> **REVERTED — does not generalize.** The octant remap assumed a fixed
+> 8-intersections-per-zone regular layout (`irec = 8*zone + k`) that holds only for
+> this kernel's deliberately simple verification donor mesh. General hexahedral donor
+> meshes (points in general position) intersect a varying number of target zones with
+> irregular per-zone face/node topology, so the remap was reverted and must not be
+> treated as a reusable lever.
 launch-bounds, LDS→private (2.6× slower), and block size gave nothing.
 
 ### VOL3D — up to 1.54× vs shipped default — *block size + stencil reuse*

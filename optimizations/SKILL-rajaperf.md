@@ -230,16 +230,69 @@ loop carrying state in registers — measure before claiming parity.
 
 **The biggest wins came from changing *what work runs or how it is mapped*, not from
 microarchitectural knobs.** Every ≥1.3× win this engagement was an
-algorithm/data-movement change — scatter→gather (atomic elimination), divergence-
-uniform work remapping (the INTSC octant mapping), kernel fusion (ENERGY), or
-stencil register reuse (VOL3D). Block size, `__launch_bounds__`, and unroll hints
-were almost always neutral.
+algorithm/data-movement change — scatter→gather (atomic elimination), kernel fusion
+(ENERGY), or stencil register reuse (VOL3D). Block size, `__launch_bounds__`, and
+unroll hints were almost always neutral.
+
+> **Caveat (INTSC_HEXRECT octant remap — REVERTED, do not generalize).** An earlier
+> draft listed an "octant-grouped work remapping" on INTSC_HEXRECT as a
+> divergence-uniform win. It has been **reverted.** The remap assumed a fixed
+> 8-intersections-per-zone regular layout (`irec = 8*zone + k`) that holds only for
+> that kernel's deliberately simple verification donor mesh. General hexahedral donor
+> meshes (points in general position) intersect a *varying* number of target zones,
+> and the intersecting faces/nodes do not follow a regular pattern between adjacent
+> zones — so this remap is **not a reusable lever** and must not be applied to general
+> intersection kernels. The general, still-valid observation is only the weaker one
+> below (independent unique-output work may be permuted); it does not license assuming
+> a fixed, regular work structure.
 
 A powerful enabling observation for these remaps: **when each unit of work writes a
 unique output and is otherwise independent, *any permutation or re-grouping of the
 work is bit-identical*.** That license is what makes divergence-reducing reorderings
 and scatter→gather inversions safe to attempt — establish it first, then remap
 aggressively.
+
+### Playbook: data-derived divergence sort (the *general* replacement for the octant remap)
+
+**When.** A kernel is branch-divergence-bound (`rocprofv3`: low `VALUUtilization`,
+low `VALUBusy`, ~0 `MemUnitStalled`) **and** each unit of work writes a unique,
+independent output (so any permutation is bit-identical).
+
+**How (INTSC_HEXRECT, ROCm 7.2.0, MI300A — kept).**
+1. Find the runtime quantity that predicts the divergent path's cost. Here it is
+   `popcount(clip)` from `intsc24_hex_filter` — the clip-loop trip count, range 0..24.
+2. Add a cheap **device classify pre-pass** that computes a small-range integer
+   **key** per work item.
+3. Build a permutation with a **counting sort** (zero histogram → classify+atomic
+   histogram → exclusive scan → scatter); small key range ⇒ a handful of tiny kernels,
+   no library needed.
+4. Main kernel reads `irec = order[i]`; output still lands at the item's own index, so
+   the checksum is **bit-identical**.
+5. Ship it as an **additive** tuning; never touch the baseline mapping.
+
+**Result.** `VALUUtilization` 54.5 % → 71.9 % (idle lanes 46 % → 28 %) at identical
+VGPR/scratch ⇒ **~1.3–1.4× bit-identical** speedup.
+
+**Account for the sort honestly — both ways.** Provide two tunings: `sorted_block`
+(amortized: build `order[]` once and reuse — realistic when the work list is stable
+across timesteps) and `sortlive_block` (per-invocation: classify+sort+main timed
+together). HEXRECT's `sortlive` is ~2.6–2.7× *slower* because the classify pre-pass
+re-runs the filter (≈ one kernel pass) and `reps=1` never amortizes it. Keep the
+optimization if it wins under at least the amortized accounting; report the
+per-invocation number too.
+
+**Why this is general where the octant remap was not.** The key is read from *actual
+geometry computed at runtime*, not from an assumed index structure (`8*zone+k`). On a
+regular mesh it recovers the octant grouping; on an arbitrary donor mesh with variable
+intersection counts it still groups equal-cost work. No mesh-structure assumption.
+
+**Know when it is *not* viable (INTSC_HEXHEX).** If the thread→work mapping is bound to
+an in-kernel reduction (e.g. a `__shfl_xor` butterfly + straddle split + fixup kernel),
+a thread-level permutation breaks correctness, and the feasible coarser reorder (whole
+reduction groups) does **not** touch *intra-group* divergence — each wavefront still
+processes the same internal cost spread. There the only lever is decoupling compute
+from the reduction (scatter to scratch, reduce separately), a large rewrite. Document
+as analyzed/not-viable rather than forcing a no-op sort.
 
 ---
 ---

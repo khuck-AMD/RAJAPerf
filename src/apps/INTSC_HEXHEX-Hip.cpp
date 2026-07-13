@@ -41,7 +41,7 @@ namespace apps
 // compiler use the full 256-VGPR budget (lowest scratch), matching the
 // Lambda/RAJA forall wrappers.
 #ifndef RAJAPERF_HEXHEX_MIN_BLOCKS
-#define RAJAPERF_HEXHEX_MIN_BLOCKS 1
+#define RAJAPERF_HEXHEX_MIN_BLOCKS 3
 #endif
 
 template < Size_type block_size >

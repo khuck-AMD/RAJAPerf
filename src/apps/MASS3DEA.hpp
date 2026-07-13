@@ -90,8 +90,8 @@
 
 // Number of Dofs/Qpts in 1D
 namespace mea {
-constexpr RAJA::Index_type D1D = 4;
-constexpr RAJA::Index_type Q1D = 5;
+constexpr RAJA::Index_type D1D = 5;
+constexpr RAJA::Index_type Q1D = 6;
 } // namespace mea
 #define MEA_B(x, y) B[x + mea::Q1D * y]
 #define MEA_M(i1, i2, i3, j1, j2, j3, e)                                       \

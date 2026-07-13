@@ -75,6 +75,11 @@ static Size_type constexpr intsc_per_zone = 8 ;
 //  Number of computed values per intersection (volume, x, y, z moments).
 static int constexpr nvals_hexrect = 4 ;
 
+//  Number of histogram bins for the data-derived divergence-sort key.
+//  The key is popcount(clip) in [0,24], i.e. the number of clipped facets
+//  predicted by intsc24_hex_filter, so 25 distinct values are possible.
+static int constexpr nclip_nbins = 25 ;
+
 }  // end namespace rajaperf
 
 #define  INTSC_HEXRECT_DATA_SETUP \

@@ -222,3 +222,124 @@ srun -n 1 --jobid=$myjob build_lc_toss4-amdclang-6.4.1-gfx942/bin/raja-perf.exe 
 
 # helper: scripts/intsc_bench.sh <tag> [factors...]   (rebuild + run + print)
 ```
+
+## 5. Addendum — ROCm 7.2.0 re-analysis (supersedes §2.4 and §3)
+
+> **What changed.** The octant-grouped work mapping documented above
+> (`octant_block_64`) has been **reverted and removed**. It assumed the test
+> mesh's exact `irec = 8*zone + k` structure (precisely 8 intersections per
+> donor zone, regular adjacency) and does **not** generalize to arbitrary
+> hexahedral donor meshes with variable intersection counts and irregular
+> adjacency. In its place we add a **general, data-derived divergence sort**
+> that recovers most of the same benefit without any mesh-structure assumption.
+
+### 5.1 Unit clarification and "no compiler effect" for this kernel
+
+The §2–§3 tables are labeled `ms` but the magnitudes are microsecond-scale
+(this is a tiny, fast kernel). Re-measuring the **same** sizes on the **same
+node** confirms there is **no meaningful 6.4.1 → 7.2.0 change** for HEXRECT
+(it has **0 VGPR spill**, so it never suffered the HEXHEX spill bug):
+
+| size | 6.4.1 `block_64` | 7.2.0 `block_64` |
+|---|---|---|
+| factor 1024  | 0.004653 ms | 0.004796 ms |
+| factor 16384 | 0.069986 ms | 0.071944 ms |
+
+Static resources under 7.2.0 (`-Rpass-analysis=kernel-resource-usage`):
+168 VGPR / 416 B-lane scratch / **0 spill**, LDS-capped occupancy (~4 waves/CU).
+
+### 5.2 7.2.0 divergence profile (`rocprofv3`)
+
+`intsc_hexrect_hip<64>` baseline, timed dispatch:
+
+| VALUUtilization | VALUBusy | MemUnitStalled |
+|---|---|---|
+| **54.5 %** | ~18 % | ~0.06 % |
+
+Low active-lane fraction (≈46 % of lanes idle per wave) with negligible memory
+stalling ⇒ **branch-divergence-bound**, exactly the regime a work reorder can help.
+
+### 5.3 General data-derived divergence sort (kept)
+
+The dominant per-record cost is the number of facets that must be clipped (the
+trip count of the clip loop in `intsc24_hex`). That count is produced at runtime
+by `intsc24_hex_filter` as `popcount(clip)`. The implementation
+(`INTSC_HEXRECT-Hip.cpp`):
+
+1. **classify pre-pass** (`intsc_hexrect_classify`): per record, gather donor
+   nodes + target bounds, run `intsc24_hex_filter`, emit `key = popcount(clip)`
+   (range 0..24) and build a histogram via atomics.
+2. **counting sort** (`intsc_hexrect_zero` → `_classify` → `_scan` → `_scatter`)
+   produces a permutation `order[]` that groups equal-key records together.
+3. main kernel reads `irec = order[i]`. Output still lands in `record[4*irec]`,
+   so the result is **bit-for-bit identical** to the baseline.
+
+Because the key is read from actual geometry (not from an index pattern), it
+**generalizes to arbitrary donor meshes** and naturally recovers the octant
+grouping on the regular test mesh.
+
+Two additive tunings are added for **both accountings**; `block_<bs>` (baseline)
+is untouched:
+
+- `sorted_block_<bs>` — **amortized**: `order[]` built once and reused (the
+  realistic case: donor/target intersection lists are stable across timesteps).
+- `sortlive_block_<bs>` — **per-invocation**: classify + sort + main kernel timed
+  together on every call.
+
+### 5.4 Results (7.2.0, `Base_HIP`, Average ms; bit-identical checksums)
+
+| size | `block_64` (baseline) | `sorted_block_64` (amortized) | `sortlive_block_64` (per-invocation) |
+|---|---|---|---|
+| factor 1024  | 0.004796 | **0.003630 (1.32×)** | 0.012670 (0.38×) |
+| factor 16384 | 0.071944 | **0.051332 (1.40×)** | 0.193615 (0.37×) |
+
+**Mechanism confirmed (`rocprofv3`).** The sort raises the main kernel's
+`VALUUtilization` from **54.5 % → 71.9 %** (idle lanes 46 % → 28 %) at *identical*
+VGPR/scratch, while `VALUBusy` (~18 %) and `MemUnitStalled` (~0 %) are unchanged
+— the gain is purely reduced control-flow divergence. The per-invocation loss is
+explained directly: the `classify` pre-pass re-runs `intsc24_hex_filter`, so it
+alone costs ≈ one main-kernel pass (~4.5 µs), and with `reps = 1` the sort is
+never amortized.
+
+### 5.5 Decision
+
+- **Keep** `sorted_block_<bs>` — a **general, bit-identical ~1.3–1.4× win** under
+  amortized accounting (the realistic reuse scenario).
+- **Keep** `sortlive_block_<bs>` — documents the honest per-invocation cost
+  (~2.6–2.7× slower; sort overhead ≈ 2× the kernel and not amortized).
+- **Removed** the `octant_block_<bs>` tuning (non-general; see header note).
+- Baseline `block_<bs>` unchanged. `checkMoments`/`checkScaledVolumes` (indexed by
+  record id) still pass; checksums match `Base_Seq` for every tuning.
+
+### 5.6 When is it worth sorting first? (break-even bound)
+
+Let `T_k` = baseline kernel time, `T_s` = sorted kernel time, and `T_build` =
+cost of one classify + counting sort. Building the order once and reusing it over
+`N` kernel launches beats the baseline when
+
+```
+T_build + N·T_s  <  N·T_k      ⇒      N  >  T_build / (T_k − T_s)
+```
+
+Measured on MI300A / 7.2.0 (`T_build = sortlive − sorted`,
+per-launch saving `= block − sorted`):
+
+| size | T_build | saving/launch (T_k−T_s) | **break-even N** |
+|---|---|---|---|
+| factor 1024  | 0.00904 ms | 0.001166 ms | **≈ 8 launches** |
+| factor 16384 | 0.14228 ms | 0.020612 ms | **≈ 7 launches** |
+
+**Rule of thumb: sort once and reuse if the same intersection-pair list will be
+processed more than ~7–8 times; otherwise leave it as `block_<bs>`.** A single
+isolated call should *not* sort (`sortlive` is ~2.6–2.7× slower — `N = 1`).
+
+**Why reuse is the common case, and a key robustness point.** The permutation
+depends only on the per-record `popcount(clip)` classification. In a host
+application the donor→target intersection list is typically built once and reused
+across many solver iterations/timesteps, so the sort amortizes far beyond
+break-even. Crucially, **the kernel output is bit-identical for *any* order**, so a
+*stale* permutation never affects correctness — only the size of the divergence
+speedup decays as geometry drifts. This means the order can be reused across many
+steps and **rebuilt only periodically** (e.g. every K steps, or when mesh motion
+exceeds a threshold), and the rebuild cadence is itself a free tuning knob: the
+worst case is simply reverting to baseline-like timing, never a wrong answer.

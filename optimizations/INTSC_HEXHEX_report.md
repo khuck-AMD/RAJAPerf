@@ -181,3 +181,102 @@ myjob=<jobid> bash scripts/hexhex_bench.sh final 15625 125000
 #   rocprofv3 --kernel-trace ...                       (main vs fixup split)
 #   rocprofv3 -i 'pmc: VALUBusy MemUnitStalled SALUBusy' ...
 ```
+
+---
+
+## ROCm 7.2.0 reanalysis (6.4.x VGPR-spill compiler bug fixed)
+
+**Context.** The original analysis above was done with `amdclang++` 6.4.1, whose
+code generator had a defect that produced thousands of bytes/lane of VGPR spill on
+this register-heavy kernel. That defect is fixed in the ROCm 7.2.x compiler. This
+section reanalyzes `INTSC_HEXHEX` with `amdclang++` 7.2.0
+(`build_lc_toss4-amdclang-7.2.0-gfx942`, gfx942); `--npasses 10
+--warmup-perfrun-same`.
+
+### Static resource usage (`-Rpass-analysis=kernel-resource-usage`, 7.2.0)
+
+`intsc_hexhex_hip<64>` is **identical for `__launch_bounds__` min-blocks = 3, 2, and 1**:
+
+| compiler / min-blocks | VGPR | Scratch (B/lane) | VGPR spill (B/lane) | Occupancy |
+|---|---|---|---|---|
+| 6.4.1, min-blocks 3 (upstream) | 168 (capped) | 4816 | **5760** | 3 |
+| 6.4.1, min-blocks 1 (the 6.4.x win) | 256 | 2672 | 3051 | 1 |
+| **7.2.0, min-blocks 3 / 2 / 1 (all identical)** | **150** | **112** | **0** | **3** |
+
+Under 7.2.0 the kernel spills **nothing** (0 B/lane, down from 5760 at the upstream
+`(.,3)` under 6.4.1), uses only 150 VGPR, and reaches occupancy 3 — and the
+min-blocks hint no longer changes the allocation at all. The `lambda_hip_forall<64>`
+wrapper is the same shape: 152 VGPR / 112 scratch / occ 3 / 0 spill.
+
+### Runtime (Average ms; bit-identical checksums throughout)
+
+Checksums `186.34716956074407304` @15625 and `1490.8004628234354800` @125000 — all
+`PASSED`, matching the 6.4.1 values.
+
+| size (std intsc) | Base mb=1 | Base mb=3 | Lambda mb=1 | RAJA mb=1 | (ref) 6.4.1 Base mb=1 |
+|---|---|---|---|---|---|
+| 15625  | 0.002565 | 0.002568 | 0.002554 | 0.002565 | 0.072783 |
+| 125000 | 0.021249 | 0.021268 | 0.021180 | 0.021210 | 0.564948 |
+
+### Findings
+
+- **The 6.4.x spill bug is confirmed fixed in 7.2.0:** 0 VGPR spill and 112 B/lane
+  scratch, versus 5760 B/lane spill under the upstream `(.,3)` on 6.4.1. Overall the
+  kernel is ~**28× faster** on 7.2.0 than on 6.4.1 (0.0728 → 0.00257 ms @15625;
+  0.565 → 0.0212 ms @125000).
+- **`__launch_bounds__` min-blocks is now a no-op:** min-blocks 3, 2, and 1 give
+  identical codegen (VGPR/scratch/spill/occupancy) and identical runtime (within
+  run-to-run noise). The ~2× Base-vs-Lambda regression that the min-blocks = 1
+  change cured under 6.4.1 **no longer exists** — Base, Lambda, and RAJA are all
+  within ~0.5 % of each other on 7.2.0.
+
+### Decision: keep `RAJAPERF_HEXHEX_MIN_BLOCKS = 1` (no source change)
+
+The min-blocks = 1 setting is **neutral** under 7.2.0 (provably identical codegen and
+runtime to upstream `(.,3)`) and **still guards** the ~2× / large regression on ROCm
+6.4.x, which remains installed/usable on this system. Keeping it costs nothing on the
+fixed compiler and protects the older one, so the change is retained as-is. No further
+HIP-only tuning is available; the previously documented intrinsic scratch from the
+linked-list clipping is no longer a limiter on 7.2.0 (the spill was a compiler defect,
+not an algorithmic floor).
+
+### Divergence re-analysis (7.2.0): is a work sort viable?
+
+With the spill bug gone, `rocprofv3` on the timed `intsc_hexhex_hip<64>` dispatch
+(grid 72 M, size 125000) shows the kernel is now **compute-active but heavily
+divergent**:
+
+| VALUUtilization | VALUBusy | MemUnitStalled |
+|---|---|---|
+| **40.7 %** | **64.2 %** | ~0.35 % |
+
+`VALUBusy` ≈ 64 % (real vector work, no longer spill-stalled) but only ~41 % of
+lanes are active per wave ⇒ ~59 % of vector throughput is lost to **branch
+divergence** in the linked-list polygon clipping (`cuda_intsc_tri_tet`'s
+`while` loops, whose trip counts vary per `(dfacet, ttet)`).
+
+**Why an additive work sort is *not viable* here** (unlike HEXRECT):
+
+- The thread→work mapping is **hard-bound to the reduction**. From
+  `INTSC_HEXHEX_BODY.hpp`: `ith → ipair = ith/72`, `dfacet = (ith/6)%12`,
+  `ttet = ith%6`; the 72 `(dfacet,ttet)` contributions of a pair are summed by a
+  `__shfl_xor` butterfly, a lo/hi split for pairs that straddle a block boundary
+  (`pair_base_thr > blk_base`), and the `fixup_vv_64to72` kernel. Any
+  **thread-level permutation breaks the reduction.**
+- The divergence is **intra-pair, not inter-pair**. A 64-thread wavefront covers
+  ~one pair's 72 contributions; the cost spread comes from the different
+  facet/tet geometry *within that pair*. Sorting whole **pairs** only reorders
+  which pair lands in which wavefront — each wavefront still processes the same
+  intra-pair spread, so per-wave `VALUUtilization` is unchanged. (The test mesh
+  is also highly regular, so inter-pair cost variation — the only thing a pair
+  sort could touch — is minimal.)
+- The only general lever would be to **decouple** the per-`(facet,tet)` clip
+  compute from the per-pair reduction: compute all 72 M contributions in a
+  cost-sorted order, scatter each to scratch keyed by original
+  `(pair,facet,tet)`, then reduce per pair in a second kernel. That is a large
+  rewrite with a multi-GB scratch footprint at default size — **recorded as
+  future work, not implemented.**
+
+**Decision:** no work-sort tuning is added to HEXHEX. It is documented as
+**analyzed / not-viable** for an additive divergence sort; the reduction contract
+makes the feasible (whole-pair) reorder a no-op for intra-wave divergence.

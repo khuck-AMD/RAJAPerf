@@ -240,7 +240,7 @@ resetting outputs. The accumulating kernels expect `+=`.
 
 ---
 
-## INTSC_HEXRECT — hex/rect intersection geometry
+## INTSC_HEXRECT — hex/rect intersection geometry (octant remap REVERTED)
 
 - **Process:** `rocprofv3` — `VALUBusy ~9%`, `MemUnitStalled ~0.04%`; ISA shows
   occupancy **LDS-limited** to ~4 waves/CU (15.9 KB LDS/block).
@@ -248,9 +248,13 @@ resetting outputs. The accumulating kernels expect `+=`.
   Records are `irec = 8*zone + k` where `k` (the octant) selects different
   facet-clip topology; the linear mapping packs **all 8 octants into every
   wavefront** -> worst-case divergence.
-- **Solution:** **octant-grouped work mapping** (new `octant_block_64` tuning).
+- **Solution (REVERTED):** **octant-grouped work mapping** (new `octant_block_64` tuning).
   A pure-arithmetic bijection makes each wavefront process a single octant.
   Bit-identical (any permutation of independent records gives the same checksum).
+- **REVERTED — not general:** the remap assumes a *fixed 8-intersections-per-zone
+  regular* layout that holds only for this simple verification donor mesh. General
+  donor meshes (points in general position) intersect a varying number of target
+  zones with irregular per-zone topology, so the remap does not apply and was removed.
 - **Levers that did nothing:** launch-bounds, block size, LDS->private (2.6x *slower*).
 
 ---
@@ -461,8 +465,10 @@ Re-validated on **6.4.1**, the gains do **NOT** fully transfer:
 ## Cross-cutting lessons for the RAJA team
 
 - **Algorithm/data-movement beats knobs.** Every >=1.3x win was a restructure
-  (sum-factorization, fusion, scatter->gather, octant remap, register reuse);
+  (sum-factorization, fusion, scatter->gather, register reuse);
   launch-bounds / unroll / occupancy hints were almost always neutral.
+  (The INTSC_HEXRECT octant remap was reverted — it relied on a regular
+  8-intersections-per-zone layout specific to that test mesh and does not generalize.)
 - **RAJA usually matches Base** when the body is a flat parallel `forall`
   (ENERGY fused, NODAL gather, INTSC remap: within ~0.3-1%).
 - **RAJA loop policy matters:** MASS3DEA's `cached` tuning spilled to scratch
@@ -483,8 +489,9 @@ Re-validated on **6.4.1**, the gains do **NOT** fully transfer:
 - **Bit-exact** for all except the (already non-deterministic) atomic baseline,
   whose gather replacement is in fact *more* deterministic.
 - A few changes are worth upstreaming behind a flag: the shared sum-factorized
-  `MASS3DEA_4` macro, the `ENERGY` fused body, the `NODAL` gather, and the
-  `INTSC` octant remap all apply to CUDA/SYCL paths too.
+  `MASS3DEA_4` macro, the `ENERGY` fused body, and the `NODAL` gather all apply to
+  CUDA/SYCL paths too. (The `INTSC` octant remap is **not** in this list — it was
+  reverted as test-mesh-specific.)
 - Watch-outs surfaced: outputs are **not reset between reps** (accumulating
   kernels must use `+=`); FEMSWEEP gains are **compiler-version-specific**.
 
